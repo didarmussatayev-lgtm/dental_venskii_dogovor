@@ -64,6 +64,9 @@ class Settings(BaseSettings):
     evolution_api_key: str = ""
     evolution_instance: str = ""
 
+    # How long the bot stays silent in a chat after a staff member writes there
+    admin_pause_minutes: int = 120
+
     clinic_timezone: str = "Asia/Almaty"  # Астана = UTC+5, тот же пояс
 
 settings = Settings()

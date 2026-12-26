@@ -1,4 +1,5 @@
 """Run from backend/: python -m unittest discover tests"""
+import time
 import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
@@ -33,10 +34,10 @@ class PhoneTest(unittest.TestCase):
                 self.assertEqual(r._normalize_phone(raw), PHONE)
 
     def test_sender(self):
-        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "remoteJidAlt": JID}), PHONE)
-        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "senderPn": JID}), PHONE)
-        self.assertIsNone(r._sender_phone({"remoteJid": "1@lid"}))
-        self.assertIsNone(r._sender_phone({"remoteJid": "1@g.us", "senderPn": JID}))
+        self.assertEqual(r._chat_phone({"remoteJid": "1@lid", "remoteJidAlt": JID}), PHONE)
+        self.assertEqual(r._chat_phone({"remoteJid": "1@lid", "senderPn": JID}), PHONE)
+        self.assertIsNone(r._chat_phone({"remoteJid": "1@lid"}))
+        self.assertIsNone(r._chat_phone({"remoteJid": "1@g.us", "senderPn": JID}))
 
 
 class ReplyTest(unittest.IsolatedAsyncioTestCase):
@@ -82,6 +83,47 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
         await r.handle_incoming_whatsapp(
             {"event": "messages.upsert", "data": {"key": {"remoteJid": JID}, "message": {"conversation": text}}}
         )
+
+    async def admin(self, message, **data):
+        key = {"remoteJid": JID, "fromMe": True}
+        await r.handle_incoming_whatsapp(
+            {"event": "messages.upsert", "data": {"key": key, "message": message, **data}}
+        )
+
+    async def test_silent_while_admin_is_talking(self):
+        for message in ({"conversation": "На какой день хотели бы перенести?"}, {"audioMessage": {}}):
+            with self.subTest(message):
+                await self.remind()
+                await self.admin(message)
+                for text in ("2", "Вторник", "Ок"):
+                    await self.reply(text)
+                self.assertEqual((self.puts, self.sent), ([], []))
+
+    async def test_bot_resumes_after_pause(self):
+        await self.remind()
+        await self.admin({"conversation": "Здравствуйте"})
+        r._pending_confirmations[PHONE]["admin_at"] -= r.settings.admin_pause_minutes * 60
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+
+    async def test_admin_message_before_reminder_does_not_silence(self):
+        await self.remind()
+        await self.admin({"conversation": "Здравствуйте"}, messageTimestamp=int(time.time()) - 600)
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+
+    async def test_bot_messages_and_reactions_do_not_silence(self):
+        await r._process_single_visit(dict(self.visit), self.day, str(self.day))
+        await self.admin({"conversation": self.sent[-1][1]})
+        await self.reply("что?")
+        await self.admin({"extendedTextMessage": {"text": self.sent[-1][1]}})
+        await self.admin({"reactionMessage": {"text": "👍"}})
+        await self.reply("1")
+        self.assertEqual(self.puts[-1]["status"], "CONFIRMED")
+
+    async def test_every_bot_answer_is_recognized_as_bot(self):
+        for text in (*r._BOT_ANSWERS, r._build_reminder_text("01.01.2027", "10:00")):
+            self.assertTrue(r._is_bot_text(text.strip()))
 
     async def test_statuses(self):
         for text, status in (("1", "CONFIRMED"), ("2", "MOVED"), ("3", "CANCELLED")):

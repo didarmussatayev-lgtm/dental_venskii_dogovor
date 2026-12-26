@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -48,8 +49,8 @@ def _normalize_phone(raw: str) -> str:
     return digits
 
 
-def _sender_phone(key: dict) -> str | None:
-    """Phone of the sender, or None if WhatsApp gave us no real number.
+def _chat_phone(key: dict) -> str | None:
+    """Phone of the patient whose chat the message is in, or None if WhatsApp gave us no real number.
 
     WhatsApp may put a hidden '...@lid' id in remoteJid. The real number is then
     in another field, whose name depends on the Evolution API version.
@@ -57,10 +58,12 @@ def _sender_phone(key: dict) -> str | None:
     remote_jid = key.get("remoteJid") or ""
     if remote_jid.endswith(("@g.us", "@broadcast", "@newsletter")):
         return None
-    for jid in (remote_jid, key.get("remoteJidAlt"), key.get("senderPn")):
+    # In our own messages senderPn is the clinic's number, not the patient's.
+    sender = None if key.get("fromMe") else key.get("senderPn")
+    for jid in (remote_jid, key.get("remoteJidAlt"), sender):
         if jid and not jid.endswith("@lid"):
             return _normalize_phone(jid)
-    logger.warning("Incoming message from %s has no phone number, reply ignored", remote_jid)
+    logger.warning("Message in chat %s has no phone number, ignored", remote_jid)
     return None
 
 
@@ -105,9 +108,13 @@ async def _send_whatsapp(number: str, text: str, _retry: bool = True) -> None:
         resp.raise_for_status()
 
 
+_REMINDER_INTRO = "Добрый вечер, у вас запланирована запись на завтра:"
+_TEST_PREFIX = "[ТЕСТ, реальный получатель:"
+
+
 def _build_reminder_text(visit_date: str, time_start: str) -> str:
     return (
-        "Добрый вечер, у вас запланирована запись на завтра:\n"
+        f"{_REMINDER_INTRO}\n"
         f"🗓️ дата: {visit_date}\n"
         f"⏰ время: {time_start} ч\n"
         f"📍 Наш адрес: {CLINIC_ADDRESS}\n"
@@ -200,8 +207,9 @@ async def _process_single_visit(visit: dict, tomorrow: date, date_str: str) -> N
             logger.warning("TEST_MODE is on but TEST_PHONE_NUMBER is not set — skipping send")
             return
         send_to = _normalize_phone(settings.test_phone_number)
-        text = f"[ТЕСТ, реальный получатель: {normalized_phone}]\n\n{text}"
+        text = f"{_TEST_PREFIX} {normalized_phone}]\n\n{text}"
 
+    sent_at = time.time()
     await _send_whatsapp(send_to, text)
 
     # Pending confirmation is still keyed by whoever will actually reply (send_to),
@@ -214,6 +222,7 @@ async def _process_single_visit(visit: dict, tomorrow: date, date_str: str) -> N
         "date": date_str,
         "time_start": time_start,
         "time_end": time_end,
+        "sent_at": sent_at,
     }
     logger.info(
         "Reminder sent to %s (real patient phone: %s, test_mode=%s) for visit %s",
@@ -378,6 +387,66 @@ _UNRECOGNIZED_FLAG = re.compile(
 )
 
 
+_ALREADY_CHANGED_TEXT = (
+    "Ваша запись уже была изменена после отправки напоминания. "
+    "Чтобы уточнить дату и время, пожалуйста, свяжитесь с клиникой."
+)
+_UNRECOGNIZED_TEXT = (
+    "Извините, не поняла ваш ответ 🙏 Пожалуйста, отправьте цифру:\n"
+    "1 - подтверждаю\n"
+    "2 - хочу перенести\n"
+    "3 - хочу отказаться"
+)
+_NOT_SAVED_TEXT = (
+    "Извините, не получилось сохранить ваш ответ. "
+    "Пожалуйста, отправьте его ещё раз чуть позже или позвоните в клинику."
+)
+_BOT_ANSWERS = {
+    _ALREADY_CHANGED_TEXT, _UNRECOGNIZED_TEXT, _NOT_SAVED_TEXT,
+    *(answer for _, answer in _REPLY_ACTIONS.values()),
+}
+# Things WhatsApp delivers as "messages" that don't mean an admin joined the chat.
+_SERVICE_MESSAGE_KEYS = {
+    "protocolMessage", "reactionMessage", "senderKeyDistributionMessage", "messageContextInfo",
+}
+
+
+def _is_bot_text(text: str) -> bool:
+    """The bot shares its number with staff, so its own messages come back as fromMe too.
+
+    They are told apart by text, which also works after a restart.
+    """
+    return text in _BOT_ANSWERS or text.startswith((_REMINDER_INTRO, _TEST_PREFIX))
+
+
+def _message_time(data: dict) -> float:
+    """When the message was written. Webhooks can arrive much later than that."""
+    now = time.time()
+    try:
+        return min(float(data.get("messageTimestamp")), now)
+    except (TypeError, ValueError):
+        return now
+
+
+def _note_admin_message(key: dict, message: dict, text: str, written_at: float) -> None:
+    """Remember that a staff member wrote to the patient after the reminder."""
+    if _is_bot_text(text) or not set(message) - _SERVICE_MESSAGE_KEYS:
+        return
+    phone = _chat_phone(key)
+    pending = _pending_confirmations.get(phone) if phone else None
+    # Messages from before the reminder must not block the answer to it.
+    if pending and written_at >= pending["sent_at"]:
+        pending["admin_at"] = max(written_at, pending.get("admin_at", 0))
+        logger.info(
+            "Admin wrote to %s, bot is silent there for %s min", phone, settings.admin_pause_minutes
+        )
+
+
+def _is_admin_active(pending: dict) -> bool:
+    admin_at = pending.get("admin_at")
+    return admin_at is not None and time.time() < admin_at + settings.admin_pause_minutes * 60
+
+
 async def handle_incoming_whatsapp(payload: dict) -> None:
     """Process an incoming Evolution API webhook payload (messages.upsert event)."""
     event = str(payload.get("event", "")).lower()
@@ -386,9 +455,6 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
 
     data = payload.get("data", {})
     key = data.get("key", {})
-    if key.get("fromMe"):
-        return  # ignore our own outgoing messages
-
     message = data.get("message") or {}
     text = (
         message.get("conversation")
@@ -396,9 +462,14 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
         or ""
     ).strip()
 
+    written_at = _message_time(data)
+    if key.get("fromMe"):
+        _note_admin_message(key, message, text, written_at)
+        return
+
     if not text:
         return
-    phone = _sender_phone(key)
+    phone = _chat_phone(key)
     if not phone:
         return
 
@@ -411,13 +482,21 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
         _pending_confirmations.pop(phone, None)
         return
 
+    delay = time.time() - written_at
+    if delay > 60:
+        logger.warning("Reply from %s was delivered to us %d s after it was written", phone, delay)
+
+    if _is_admin_active(pending):
+        logger.info("Admin is talking to %s, reply '%s' left to them", phone, text)
+        return
+
     digit = _classify_reply(text)
 
     try:
         visit = await _fetch_unchanged_visit(pending)
     except Exception:
         logger.exception("Could not re-read visit %s, status left as is", pending["visit_id"])
-        await _send_not_saved(phone)
+        await _send_whatsapp(phone, _NOT_SAVED_TEXT)
         return
 
     if visit is None:
@@ -427,18 +506,14 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
         )
         _pending_confirmations.pop(phone, None)
         if digit:
-            await _send_whatsapp(
-                phone,
-                "Ваша запись уже была изменена после отправки напоминания. "
-                "Чтобы уточнить дату и время, пожалуйста, свяжитесь с клиникой.",
-            )
+            await _send_whatsapp(phone, _ALREADY_CHANGED_TEXT)
         return
 
     if digit:
         status, answer = _REPLY_ACTIONS[digit]
         if not await _update_visit_status(pending, visit, status):
             # Keep `pending` so that the patient can simply answer again.
-            await _send_not_saved(phone)
+            await _send_whatsapp(phone, _NOT_SAVED_TEXT)
             return
         _pending_confirmations.pop(phone, None)
         await _send_whatsapp(phone, answer)
@@ -451,18 +526,4 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
     flagged_note = f"{note} | [WhatsApp] Не распознан ответ пациента: '{text}'. Нужен звонок.".strip(" |")
     status = "CONFIRMED" if visit.get("status") == "CONFIRMED" else "NOT_CONFIRMED"
     await _update_visit_status(pending, visit, status, note=flagged_note)
-    await _send_whatsapp(
-        phone,
-        "Извините, не поняла ваш ответ 🙏 Пожалуйста, отправьте цифру:\n"
-        "1 - подтверждаю\n"
-        "2 - хочу перенести\n"
-        "3 - хочу отказаться",
-    )
-
-
-async def _send_not_saved(phone: str) -> None:
-    await _send_whatsapp(
-        phone,
-        "Извините, не получилось сохранить ваш ответ. "
-        "Пожалуйста, отправьте его ещё раз чуть позже или позвоните в клинику.",
-    )
+    await _send_whatsapp(phone, _UNRECOGNIZED_TEXT)
