@@ -1,0 +1,166 @@
+"""Run from backend/: python -m unittest discover tests"""
+import unittest
+from datetime import date, timedelta
+from unittest.mock import patch
+
+from app import reminders as r
+
+PHONE = "77771234567"
+JID = f"{PHONE}@s.whatsapp.net"
+
+
+class ClassifyReplyTest(unittest.TestCase):
+    def test_replies(self):
+        cases = {
+            "1": "1", " 1.": "1", "1️⃣": "1", "1 спасибо": "1", "1 приду к 10:00": "1",
+            "1-подтверждаю": "1", "Да, приду": "1", "ок": "1", "Подтверждаю запись": "1", "иә": "1",
+            "2": "2", "хочу перенести": "2", "Не смогу прийти, перенесите пожалуйста": "2",
+            "3": "3", "отмените": "3", "не приду": "3", "не буду": "3",
+            "Давайте на вторник": None, "около трёх": None, "пока": None,
+            "10 утра можно?": None, "15:00": None, "2 часа": None, "3 января": None, "1, 2": None,
+            "не отменяйте, приду": None, "не подтверждаю": None, "приду во вторник": None,
+            "1 хочу отказаться": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(r._classify_reply(text), expected)
+
+
+class PhoneTest(unittest.TestCase):
+    def test_normalize(self):
+        for raw in ("+7 777 123 45 67", "8 (777) 123-45-67", "7771234567", JID, f"{PHONE}:12@s.whatsapp.net"):
+            with self.subTest(raw):
+                self.assertEqual(r._normalize_phone(raw), PHONE)
+
+    def test_sender(self):
+        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "remoteJidAlt": JID}), PHONE)
+        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "senderPn": JID}), PHONE)
+        self.assertIsNone(r._sender_phone({"remoteJid": "1@lid"}))
+        self.assertIsNone(r._sender_phone({"remoteJid": "1@g.us", "senderPn": JID}))
+
+
+class ReplyTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.day = date.today() + timedelta(days=2)
+        self.visit = {
+            "visit_id": 1, "patient_id": 2, "cabinet_id": 3, "doctor_id": 4, "status": "PLANNED",
+            "visit_start": f"{self.day} 10:00:00", "visit_end": f"{self.day} 11:00:00", "note": "",
+        }
+        self.patient_phone = "+7 777 123 45 67"
+        self.puts, self.sent = [], []
+        self.put_response, self.get_error = {"result": "ok"}, None
+
+        async def get(path, params=None):
+            if self.get_error:
+                raise self.get_error
+            if path.startswith("/patients"):
+                return {"data": {"phone": self.patient_phone}}
+            on_day = self.visit["visit_start"].startswith(params["from"])
+            return {"data": [dict(self.visit)] if on_day else []}
+
+        async def put(payload):
+            self.puts.append(payload)
+            return self.put_response
+
+        async def send(number, text):
+            self.sent.append((number, text))
+
+        for name, value in (("_cliniccards_get", get), ("_cliniccards_put_visit", put), ("_send_whatsapp", send)):
+            patcher = patch.object(r, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.object(r.settings, "test_mode", False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        r._pending_confirmations.clear()
+
+    async def remind(self):
+        await r._process_single_visit(dict(self.visit), self.day, str(self.day))
+        self.sent.clear()
+
+    async def reply(self, text):
+        await r.handle_incoming_whatsapp(
+            {"event": "messages.upsert", "data": {"key": {"remoteJid": JID}, "message": {"conversation": text}}}
+        )
+
+    async def test_statuses(self):
+        for text, status in (("1", "CONFIRMED"), ("2", "MOVED"), ("3", "CANCELLED")):
+            with self.subTest(text):
+                self.puts.clear()
+                await self.remind()
+                await self.reply(text)
+                self.assertEqual([p["status"] for p in self.puts], [status])
+                self.assertEqual(self.puts[0]["date"], str(self.day))
+                self.assertEqual((self.puts[0]["time_start"], self.puts[0]["time_end"]), ("10:00", "11:00"))
+                self.assertFalse(r._pending_confirmations)
+
+    async def test_phone_stored_with_8(self):
+        self.patient_phone = "8 777 123 45 67"
+        await self.remind()
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+
+    async def test_visit_changed_by_staff_is_never_written(self):
+        other_day = self.day + timedelta(days=3)
+        changes = (
+            {"visit_start": f"{other_day} 15:00:00"},
+            {"visit_start": f"{self.day} 15:00:00"},
+            {"status": "CANCELLED"},
+            {"visit_id": 99},
+        )
+        original = dict(self.visit)
+        for change in changes:
+            for text in ("1", "2", "3", "Давайте на вторник"):
+                with self.subTest(change=change, text=text):
+                    self.visit = dict(original)
+                    await self.remind()
+                    self.visit.update(change)
+                    await self.reply(text)
+                    self.assertEqual(self.puts, [])
+                    self.assertFalse(r._pending_confirmations)
+
+    async def test_staff_edits_are_kept(self):
+        await self.remind()
+        self.visit.update(note="от админа", doctor_id=40, cabinet_id=30)
+        await self.reply("1")
+        put = self.puts[0]
+        self.assertEqual((put["note"], put["doctor_id"], put["cabinet_id"]), ("от админа", 40, 30))
+
+    async def test_rejected_update_is_not_reported_as_confirmed(self):
+        await self.remind()
+        self.put_response = {"result": "fail", "error": "x"}
+        await self.reply("1")
+        self.assertIn("не получилось сохранить", self.sent[-1][1])
+        self.put_response = {"result": "ok"}
+        await self.reply("1")
+        self.assertIn("подтверждена", self.sent[-1][1])
+
+    async def test_nothing_written_if_crm_unreadable(self):
+        await self.remind()
+        self.get_error = RuntimeError("down")
+        await self.reply("1")
+        self.assertEqual(self.puts, [])
+        self.assertIn(PHONE, r._pending_confirmations)
+
+    async def test_expired(self):
+        await self.remind()
+        r._pending_confirmations[PHONE]["date"] = str(date.today() - timedelta(days=2))
+        await self.reply("1")
+        self.assertEqual((self.puts, self.sent), ([], []))
+
+    async def test_unrecognized_flags_visit_once(self):
+        self.visit["note"] = "аллергия"
+        await self.remind()
+        await self.reply("что?")
+        self.visit.update(note=self.puts[-1]["note"], status=self.puts[-1]["status"])
+        await self.reply("привет")
+        self.assertEqual(self.puts[-1]["status"], "NOT_CONFIRMED")
+        self.assertEqual(
+            self.puts[-1]["note"], "аллергия | [WhatsApp] Не распознан ответ пациента: 'привет'. Нужен звонок."
+        )
+        await self.reply("1")
+        self.assertEqual(self.puts[-1]["status"], "CONFIRMED")
+
+
+if __name__ == "__main__":
+    unittest.main()
