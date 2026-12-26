@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -115,9 +115,10 @@ async def on_startup():
     start_scheduler()
 
 @app.post("/api/v1/whatsapp-webhook")
-async def whatsapp_webhook(request: Request):
+async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks):
     payload = await request.json()
-    await handle_incoming_whatsapp(payload)
+    # Handling waits for the patient's other messages, so answer Evolution API first.
+    background_tasks.add_task(handle_incoming_whatsapp, payload)
     return {"status": "ok"}
     
 #УДАЛИТЬ КОГДА НАСТОЯЩИЙ начало

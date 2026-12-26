@@ -25,6 +25,10 @@ CLINIC_SITE = "https://go.2gis.com/sfdj62"
 SEND_DELAY_SECONDS = 3
 # Delay before a single retry if a send fails (e.g. transient session drop).
 RETRY_DELAY_SECONDS = 8
+# How long to collect a patient's messages before acting on them. After a connection
+# drop Evolution API delivers everything it missed within a few seconds, the patient's
+# reply often ahead of the admin's message that already dealt with it.
+REPLY_BATCH_SECONDS = 15
 
 # In-memory store: normalized phone -> pending visit info awaiting patient's reply.
 # NOTE: this is cleared on every process restart. Since reminders are sent in the
@@ -414,8 +418,12 @@ _SERVICE_MESSAGE_KEYS = {
 def _is_bot_text(text: str) -> bool:
     """The bot shares its number with staff, so its own messages come back as fromMe too.
 
-    They are told apart by text, which also works after a restart.
+    They are told apart by text, which also works after a restart. The automatic
+    greeting of WhatsApp Business is not an admin either.
     """
+    greeting = settings.whatsapp_auto_greeting.strip()
+    if greeting and text.startswith(greeting):
+        return True
     return text in _BOT_ANSWERS or text.startswith((_REMINDER_INTRO, _TEST_PREFIX))
 
 
@@ -442,9 +450,23 @@ def _note_admin_message(key: dict, message: dict, text: str, written_at: float) 
         )
 
 
-def _is_admin_active(pending: dict) -> bool:
+def _is_left_to_admin(pending: dict, written_at: float) -> bool:
+    """True for replies written before the admin's last message or during the pause after it.
+
+    Compares when messages were written, not when they reached us, so that late
+    delivery neither shortens nor stretches the pause.
+    """
     admin_at = pending.get("admin_at")
-    return admin_at is not None and time.time() < admin_at + settings.admin_pause_minutes * 60
+    return admin_at is not None and written_at < admin_at + settings.admin_pause_minutes * 60
+
+
+def _classify_replies(texts: list[str]) -> str | None:
+    """Intent of several messages taken together, or None if there is none or they contradict.
+
+    "2", "Вторник", "Ок": the "Ок" must not confirm the visit the patient wants to move.
+    """
+    digits = {digit for digit in map(_classify_reply, texts) if digit}
+    return digits.pop() if len(digits) == 1 else None
 
 
 async def handle_incoming_whatsapp(payload: dict) -> None:
@@ -477,20 +499,41 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
     if not pending:
         logger.info("Received '%s' from %s but no pending confirmation found", text, phone)
         return
-    if _is_expired(pending):
-        logger.info("Reply from %s came after visit %s started, ignored", phone, pending["visit_id"])
-        _pending_confirmations.pop(phone, None)
+    # Whole seconds, because that is how WhatsApp reports message time.
+    if written_at < int(pending["sent_at"]):
+        logger.info("Message '%s' from %s was written before the reminder, ignored", text, phone)
         return
 
     delay = time.time() - written_at
     if delay > 60:
         logger.warning("Reply from %s was delivered to us %d s after it was written", phone, delay)
 
-    if _is_admin_active(pending):
-        logger.info("Admin is talking to %s, reply '%s' left to them", phone, text)
+    # The first message waits for the rest and then handles them all at once.
+    inbox = pending.setdefault("inbox", [])
+    inbox.append((written_at, text))
+    if len(inbox) > 1:
+        return
+    await asyncio.sleep(REPLY_BATCH_SECONDS)
+    async with pending.setdefault("lock", asyncio.Lock()):
+        pending["inbox"] = []
+        # Could have been answered while we were waiting.
+        if _pending_confirmations.get(phone) is pending:
+            await _process_replies(phone, pending, sorted(inbox, key=lambda reply: reply[0]))
+
+
+async def _process_replies(phone: str, pending: dict, replies: list[tuple[float, str]]) -> None:
+    """Act on everything the patient wrote in one batch."""
+    if _is_expired(pending):
+        logger.info("Reply from %s came after visit %s started, ignored", phone, pending["visit_id"])
+        _pending_confirmations.pop(phone, None)
         return
 
-    digit = _classify_reply(text)
+    texts = [text for written_at, text in replies if not _is_left_to_admin(pending, written_at)]
+    if not texts:
+        logger.info("Admin is talking to %s, %d replies left to them", phone, len(replies))
+        return
+    text = " / ".join(texts)
+    digit = _classify_replies(texts)
 
     try:
         visit = await _fetch_unchanged_visit(pending)
