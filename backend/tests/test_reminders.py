@@ -57,8 +57,8 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
                 raise self.get_error
             if path.startswith("/patients"):
                 return {"data": {"phone": self.patient_phone}}
-            on_day = self.visit["visit_start"].startswith(params["from"])
-            return {"data": [dict(self.visit)] if on_day else []}
+            visits = [self.visit, *self.more_visits]
+            return {"data": [dict(v) for v in visits if v["visit_start"].startswith(params["from"])]}
 
         async def put(payload):
             self.puts.append(payload)
@@ -72,10 +72,14 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
             patcher = patch.object(r, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch.object(r.settings, "test_mode", False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.more_visits = []
+        for name, value in (("test_mode", False), ("database_url", "")):
+            patcher = patch.object(r.settings, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         r._pending_confirmations.clear()
+        r._inbox.clear()
+        r._locks.clear()
 
     async def remind(self):
         await r._process_single_visit(dict(self.visit), self.day, str(self.day))
@@ -105,7 +109,7 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
     async def test_bot_resumes_after_pause(self):
         await self.remind()
         await self.admin({"conversation": "Здравствуйте"})
-        r._pending_confirmations[PHONE]["admin_at"] -= r.settings.admin_pause_minutes * 60
+        r._pending_confirmations[PHONE][0]["admin_at"] -= r.settings.admin_pause_minutes * 60
         await self.reply("1")
         self.assertEqual(self.puts[0]["status"], "CONFIRMED")
 
@@ -117,7 +121,7 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reply_delivered_ahead_of_admin_message(self):
         await self.remind()
-        r._pending_confirmations[PHONE]["sent_at"] -= 3 * 3600
+        r._pending_confirmations[PHONE][0]["sent_at"] -= 3 * 3600
         # Everything was written over two hours ago and arrives at once, the "2" first.
         start = int(time.time()) - 9000
         await asyncio.gather(
@@ -185,6 +189,43 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
         for text in (*r._BOT_ANSWERS, r._build_reminder_text("01.01.2027", "10:00")):
             self.assertTrue(r._is_bot_text(text.strip()))
 
+    async def remind_two(self):
+        self.more_visits = [dict(self.visit, visit_id=2, visit_start=f"{self.day} 12:00:00")]
+        await r._process_single_visit(self.more_visits[0], self.day, str(self.day))
+        await self.remind()
+
+    async def test_one_confirms_all_visits_on_the_phone(self):
+        await self.remind_two()
+        await self.reply("1")
+        self.assertEqual({(p["visit_id"], p["status"]) for p in self.puts}, {(1, "CONFIRMED"), (2, "CONFIRMED")})
+        self.assertIn("12:00", self.sent[-1][1])
+        self.assertTrue(r._is_bot_text(self.sent[-1][1]))
+        self.assertEqual(len(self.sent), 1)
+        self.assertFalse(r._pending_confirmations)
+
+    async def test_staff_decide_which_of_several_visits_to_change(self):
+        for text in ("2", "3"):
+            with self.subTest(text):
+                self.puts.clear()
+                await self.remind_two()
+                await self.reply(text)
+                self.assertEqual([p["status"] for p in self.puts], ["NOT_CONFIRMED"] * 2)
+                self.assertIn("Нужен звонок", self.puts[0]["note"])
+                self.assertEqual(self.sent, [(PHONE, r._WHICH_VISIT_TEXT)])
+                self.assertFalse(r._pending_confirmations)
+
+    async def test_one_of_two_visits_moved_by_staff(self):
+        await self.remind_two()
+        self.more_visits[0]["visit_start"] = f"{self.day} 17:00:00"
+        await self.reply("1")
+        self.assertEqual([p["visit_id"] for p in self.puts], [1])
+
+    async def test_test_number_keeps_only_last_visit(self):
+        with patch.object(r.settings, "test_mode", True), patch.object(r.settings, "test_phone_number", PHONE):
+            await self.remind_two()
+        await self.reply("1")
+        self.assertEqual([p["visit_id"] for p in self.puts], [1])
+
     async def test_statuses(self):
         for text, status in (("1", "CONFIRMED"), ("2", "MOVED"), ("3", "CANCELLED")):
             with self.subTest(text):
@@ -246,7 +287,7 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_expired(self):
         await self.remind()
-        r._pending_confirmations[PHONE]["date"] = str(date.today() - timedelta(days=2))
+        r._pending_confirmations[PHONE][0]["date"] = str(date.today() - timedelta(days=2))
         await self.reply("1")
         self.assertEqual((self.puts, self.sent), ([], []))
 

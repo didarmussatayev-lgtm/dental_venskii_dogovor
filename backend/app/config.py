@@ -55,6 +55,9 @@ class Settings(BaseSettings):
             }
         return None
     
+    # Postgres that keeps reminders awaiting a reply across restarts. Empty = memory only.
+    database_url: str = ""
+
     # ClinicCards CRM
     cliniccards_token: str = ""
     cliniccards_base_url: str = "https://cliniccards.com/api"

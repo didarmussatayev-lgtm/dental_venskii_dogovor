@@ -15,7 +15,7 @@ from .config import settings
 from .docgen import convert_to_pdf, generate_docx
 from .drive import build_patient_filename_base, upload_documents
 from .models import AgreementRequest
-from .reminders import handle_incoming_whatsapp, start_scheduler
+from .reminders import handle_incoming_whatsapp, start_scheduler, restore_pending
 from .reminders import send_daily_reminders 
 #удалить строку выше
 logging.basicConfig(
@@ -112,6 +112,7 @@ app.add_middleware(
 )
 @app.on_event("startup")
 async def on_startup():
+    await restore_pending()
     start_scheduler()
 
 @app.post("/api/v1/whatsapp-webhook")

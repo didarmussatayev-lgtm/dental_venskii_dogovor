@@ -12,6 +12,7 @@ import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+from . import store
 from .config import settings
 
 logger = logging.getLogger(__name__)
@@ -30,12 +31,46 @@ RETRY_DELAY_SECONDS = 8
 # reply often ahead of the admin's message that already dealt with it.
 REPLY_BATCH_SECONDS = 15
 
-# In-memory store: normalized phone -> pending visit info awaiting patient's reply.
-# NOTE: this is cleared on every process restart. Since reminders are sent in the
-# morning and replies are expected the same day, this is usually fine, but if
-# Railway restarts the container mid-day, pending confirmations are lost.
-# For stronger durability, swap this dict for Redis or a small DB table.
-_pending_confirmations: dict[str, dict[str, Any]] = {}
+# Normalized phone -> visits awaiting this patient's reply (a family can share one phone).
+# Every change is copied to Postgres, see store.py.
+_pending_confirmations: dict[str, list[dict[str, Any]]] = {}
+# Phone -> (time, text) of messages that are about to be handled together.
+_inbox: dict[str, list[tuple[float, str]]] = {}
+# One batch per phone at a time.
+_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _remember(phone: str, pending: dict) -> None:
+    # In test mode all patients share the test number, and one "1" must not confirm them all.
+    for old in list(_pending_confirmations.get(phone, [])):
+        if settings.test_mode or old["visit_id"] == pending["visit_id"]:
+            await _forget(phone, old)
+    _pending_confirmations.setdefault(phone, []).append(pending)
+    await store.save(phone, pending)
+
+
+async def _forget(phone: str, pending: dict) -> None:
+    left = [other for other in _pending_confirmations.get(phone, []) if other is not pending]
+    if left:
+        _pending_confirmations[phone] = left
+    else:
+        _pending_confirmations.pop(phone, None)
+    await store.delete(phone, pending)
+
+
+async def _forget_expired() -> None:
+    for phone, visits in list(_pending_confirmations.items()):
+        for pending in visits:
+            if _is_expired(pending):
+                await _forget(phone, pending)
+
+
+async def restore_pending() -> None:
+    """Load what was awaiting a reply before the restart."""
+    for phone, pending in await store.load():
+        _pending_confirmations.setdefault(phone, []).append(pending)
+    await _forget_expired()
+    logger.info("Visits awaiting a reply: %d", sum(map(len, _pending_confirmations.values())))
 
 
 def _normalize_phone(raw: str) -> str:
@@ -134,6 +169,7 @@ def _build_reminder_text(visit_date: str, time_start: str) -> str:
 
 async def send_daily_reminders() -> None:
     """Fetch tomorrow's visits, send WhatsApp reminders, and remember them for later confirmation."""
+    await _forget_expired()
     tomorrow = date.today() + timedelta(days=1)
     date_str = tomorrow.strftime("%Y-%m-%d")
     logger.info("Reminders job: fetching visits for %s", date_str)
@@ -218,7 +254,7 @@ async def _process_single_visit(visit: dict, tomorrow: date, date_str: str) -> N
 
     # Pending confirmation is still keyed by whoever will actually reply (send_to),
     # so that replying 1/2/3 from the test number updates the correct real visit.
-    _pending_confirmations[send_to] = {
+    await _remember(send_to, {
         "visit_id": visit_id,
         "patient_id": patient_id,
         "cabinet_id": cabinet_id,
@@ -227,7 +263,7 @@ async def _process_single_visit(visit: dict, tomorrow: date, date_str: str) -> N
         "time_start": time_start,
         "time_end": time_end,
         "sent_at": sent_at,
-    }
+    })
     logger.info(
         "Reminder sent to %s (real patient phone: %s, test_mode=%s) for visit %s",
         send_to, normalized_phone, settings.test_mode, visit_id,
@@ -405,8 +441,13 @@ _NOT_SAVED_TEXT = (
     "Извините, не получилось сохранить ваш ответ. "
     "Пожалуйста, отправьте его ещё раз чуть позже или позвоните в клинику."
 )
+_ALL_CONFIRMED_INTRO = "Спасибо! Подтверждены все ваши записи:"
+_WHICH_VISIT_TEXT = (
+    "У вас несколько записей. Напишите, пожалуйста, какую из них нужно перенести или отменить, "
+    "и администратор вам поможет."
+)
 _BOT_ANSWERS = {
-    _ALREADY_CHANGED_TEXT, _UNRECOGNIZED_TEXT, _NOT_SAVED_TEXT,
+    _ALREADY_CHANGED_TEXT, _UNRECOGNIZED_TEXT, _NOT_SAVED_TEXT, _WHICH_VISIT_TEXT,
     *(answer for _, answer in _REPLY_ACTIONS.values()),
 }
 # Things WhatsApp delivers as "messages" that don't mean an admin joined the chat.
@@ -424,7 +465,7 @@ def _is_bot_text(text: str) -> bool:
     greeting = settings.whatsapp_auto_greeting.strip()
     if greeting and text.startswith(greeting):
         return True
-    return text in _BOT_ANSWERS or text.startswith((_REMINDER_INTRO, _TEST_PREFIX))
+    return text in _BOT_ANSWERS or text.startswith((_REMINDER_INTRO, _TEST_PREFIX, _ALL_CONFIRMED_INTRO))
 
 
 def _message_time(data: dict) -> float:
@@ -436,18 +477,19 @@ def _message_time(data: dict) -> float:
         return now
 
 
-def _note_admin_message(key: dict, message: dict, text: str, written_at: float) -> None:
+async def _note_admin_message(key: dict, message: dict, text: str, written_at: float) -> None:
     """Remember that a staff member wrote to the patient after the reminder."""
     if _is_bot_text(text) or not set(message) - _SERVICE_MESSAGE_KEYS:
         return
     phone = _chat_phone(key)
-    pending = _pending_confirmations.get(phone) if phone else None
-    # Messages from before the reminder must not block the answer to it.
-    if pending and written_at >= pending["sent_at"]:
-        pending["admin_at"] = max(written_at, pending.get("admin_at", 0))
-        logger.info(
-            "Admin wrote to %s, bot is silent there for %s min", phone, settings.admin_pause_minutes
-        )
+    for pending in list(_pending_confirmations.get(phone, [])) if phone else []:
+        # Messages from before the reminder must not block the answer to it.
+        if written_at >= pending["sent_at"]:
+            pending["admin_at"] = max(written_at, pending.get("admin_at", 0))
+            logger.info(
+                "Admin wrote to %s, bot is silent there for %s min", phone, settings.admin_pause_minutes
+            )
+            await store.save(phone, pending)
 
 
 def _is_left_to_admin(pending: dict, written_at: float) -> bool:
@@ -486,7 +528,7 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
 
     written_at = _message_time(data)
     if key.get("fromMe"):
-        _note_admin_message(key, message, text, written_at)
+        await _note_admin_message(key, message, text, written_at)
         return
 
     if not text:
@@ -495,13 +537,8 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
     if not phone:
         return
 
-    pending = _pending_confirmations.get(phone)
-    if not pending:
+    if phone not in _pending_confirmations:
         logger.info("Received '%s' from %s but no pending confirmation found", text, phone)
-        return
-    # Whole seconds, because that is how WhatsApp reports message time.
-    if written_at < int(pending["sent_at"]):
-        logger.info("Message '%s' from %s was written before the reminder, ignored", text, phone)
         return
 
     delay = time.time() - written_at
@@ -509,64 +546,88 @@ async def handle_incoming_whatsapp(payload: dict) -> None:
         logger.warning("Reply from %s was delivered to us %d s after it was written", phone, delay)
 
     # The first message waits for the rest and then handles them all at once.
-    inbox = pending.setdefault("inbox", [])
+    inbox = _inbox.setdefault(phone, [])
     inbox.append((written_at, text))
     if len(inbox) > 1:
         return
     await asyncio.sleep(REPLY_BATCH_SECONDS)
-    async with pending.setdefault("lock", asyncio.Lock()):
-        pending["inbox"] = []
-        # Could have been answered while we were waiting.
-        if _pending_confirmations.get(phone) is pending:
-            await _process_replies(phone, pending, sorted(inbox, key=lambda reply: reply[0]))
+    async with _locks.setdefault(phone, asyncio.Lock()):
+        replies = sorted(_inbox.pop(phone), key=lambda reply: reply[0])
+        await _process_replies(phone, replies)
 
 
-async def _process_replies(phone: str, pending: dict, replies: list[tuple[float, str]]) -> None:
+def _is_answer_to(pending: dict, written_at: float) -> bool:
+    # Whole seconds, because that is how WhatsApp reports message time.
+    return written_at >= int(pending["sent_at"]) and not _is_left_to_admin(pending, written_at)
+
+
+async def _process_replies(phone: str, replies: list[tuple[float, str]]) -> None:
     """Act on everything the patient wrote in one batch."""
-    if _is_expired(pending):
-        logger.info("Reply from %s came after visit %s started, ignored", phone, pending["visit_id"])
-        _pending_confirmations.pop(phone, None)
-        return
-
-    texts = [text for written_at, text in replies if not _is_left_to_admin(pending, written_at)]
-    if not texts:
-        logger.info("Admin is talking to %s, %d replies left to them", phone, len(replies))
+    await _forget_expired()
+    waiting = [
+        pending for pending in _pending_confirmations.get(phone, [])
+        if any(_is_answer_to(pending, written_at) for written_at, _ in replies)
+    ]
+    texts = [
+        text for written_at, text in replies
+        if any(_is_answer_to(pending, written_at) for pending in waiting)
+    ]
+    if not waiting:
+        logger.info(
+            "%d messages from %s not handled: nothing to answer, or an admin is talking there",
+            len(replies), phone,
+        )
         return
     text = " / ".join(texts)
     digit = _classify_replies(texts)
 
     try:
-        visit = await _fetch_unchanged_visit(pending)
+        fresh = [(pending, await _fetch_unchanged_visit(pending)) for pending in waiting]
     except Exception:
-        logger.exception("Could not re-read visit %s, status left as is", pending["visit_id"])
+        logger.exception("Could not re-read visits of %s, statuses left as is", phone)
         await _send_whatsapp(phone, _NOT_SAVED_TEXT)
         return
 
-    if visit is None:
-        logger.info(
-            "Visit %s was changed in ClinicCards after the reminder, reply '%s' from %s not applied",
-            pending["visit_id"], text, phone,
-        )
-        _pending_confirmations.pop(phone, None)
+    for pending, visit in fresh:
+        if visit is None:
+            logger.info(
+                "Visit %s was changed in ClinicCards after the reminder, reply '%s' from %s not applied",
+                pending["visit_id"], text, phone,
+            )
+            await _forget(phone, pending)
+    visits = [(pending, visit) for pending, visit in fresh if visit is not None]
+    if not visits:
         if digit:
             await _send_whatsapp(phone, _ALREADY_CHANGED_TEXT)
         return
 
-    if digit:
+    # "1" confirms all visits, but which of them to move or cancel is for staff to find out.
+    if digit == "1" or (digit and len(waiting) == 1):
         status, answer = _REPLY_ACTIONS[digit]
-        if not await _update_visit_status(pending, visit, status):
-            # Keep `pending` so that the patient can simply answer again.
-            await _send_whatsapp(phone, _NOT_SAVED_TEXT)
-            return
-        _pending_confirmations.pop(phone, None)
+        all_saved = True
+        for pending, visit in visits:
+            if await _update_visit_status(pending, visit, status):
+                await _forget(phone, pending)
+            else:
+                all_saved = False  # still pending, so the patient can simply answer again
+        if not all_saved:
+            answer = _NOT_SAVED_TEXT
+        elif len(visits) > 1:
+            answer = "\n".join([_ALL_CONFIRMED_INTRO, *(
+                f"{date.fromisoformat(pending['date']):%d.%m.%Y} {pending['time_start']}" for pending, _ in visits
+            )])
         await _send_whatsapp(phone, answer)
         return
 
-    # Unrecognized reply: flag the visit for staff to call the patient. `pending` stays
-    # active so that a clear 1/2/3 still works. Replace our previous flag, if any, and
-    # don't downgrade a visit that staff have already confirmed.
-    note = _UNRECOGNIZED_FLAG.sub("", visit.get("note") or "")
-    flagged_note = f"{note} | [WhatsApp] Не распознан ответ пациента: '{text}'. Нужен звонок.".strip(" |")
-    status = "CONFIRMED" if visit.get("status") == "CONFIRMED" else "NOT_CONFIRMED"
-    await _update_visit_status(pending, visit, status, note=flagged_note)
-    await _send_whatsapp(phone, _UNRECOGNIZED_TEXT)
+    # Unclear reply: flag the visits for staff to call the patient. They stay pending so that
+    # a clear 1/2/3 still works, unless we know that staff have to sort it out. Replace our
+    # previous flag, if any, and don't downgrade a visit that staff have already confirmed.
+    details = " (несколько записей)" if digit else ""
+    for pending, visit in visits:
+        note = _UNRECOGNIZED_FLAG.sub("", visit.get("note") or "")
+        flag = f"[WhatsApp] Не распознан ответ пациента: '{text}'{details}. Нужен звонок."
+        status = "CONFIRMED" if visit.get("status") == "CONFIRMED" else "NOT_CONFIRMED"
+        saved = await _update_visit_status(pending, visit, status, note=f"{note} | {flag}".strip(" |"))
+        if digit and saved:
+            await _forget(phone, pending)
+    await _send_whatsapp(phone, _WHICH_VISIT_TEXT if digit else _UNRECOGNIZED_TEXT)
