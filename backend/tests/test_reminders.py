@@ -1,4 +1,6 @@
 """Run from backend/: python -m unittest discover tests"""
+import asyncio
+import time
 import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
@@ -33,10 +35,10 @@ class PhoneTest(unittest.TestCase):
                 self.assertEqual(r._normalize_phone(raw), PHONE)
 
     def test_sender(self):
-        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "remoteJidAlt": JID}), PHONE)
-        self.assertEqual(r._sender_phone({"remoteJid": "1@lid", "senderPn": JID}), PHONE)
-        self.assertIsNone(r._sender_phone({"remoteJid": "1@lid"}))
-        self.assertIsNone(r._sender_phone({"remoteJid": "1@g.us", "senderPn": JID}))
+        self.assertEqual(r._chat_phone({"remoteJid": "1@lid", "remoteJidAlt": JID}), PHONE)
+        self.assertEqual(r._chat_phone({"remoteJid": "1@lid", "senderPn": JID}), PHONE)
+        self.assertIsNone(r._chat_phone({"remoteJid": "1@lid"}))
+        self.assertIsNone(r._chat_phone({"remoteJid": "1@g.us", "senderPn": JID}))
 
 
 class ReplyTest(unittest.IsolatedAsyncioTestCase):
@@ -65,7 +67,8 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
         async def send(number, text):
             self.sent.append((number, text))
 
-        for name, value in (("_cliniccards_get", get), ("_cliniccards_put_visit", put), ("_send_whatsapp", send)):
+        for name, value in (("_cliniccards_get", get), ("_cliniccards_put_visit", put), ("_send_whatsapp", send),
+                            ("REPLY_BATCH_SECONDS", 0)):
             patcher = patch.object(r, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -78,10 +81,109 @@ class ReplyTest(unittest.IsolatedAsyncioTestCase):
         await r._process_single_visit(dict(self.visit), self.day, str(self.day))
         self.sent.clear()
 
-    async def reply(self, text):
+    async def reply(self, text, **data):
+        message = {"conversation": text}
         await r.handle_incoming_whatsapp(
-            {"event": "messages.upsert", "data": {"key": {"remoteJid": JID}, "message": {"conversation": text}}}
+            {"event": "messages.upsert", "data": {"key": {"remoteJid": JID}, "message": message, **data}}
         )
+
+    async def admin(self, message, **data):
+        key = {"remoteJid": JID, "fromMe": True}
+        await r.handle_incoming_whatsapp(
+            {"event": "messages.upsert", "data": {"key": key, "message": message, **data}}
+        )
+
+    async def test_silent_while_admin_is_talking(self):
+        for message in ({"conversation": "На какой день хотели бы перенести?"}, {"audioMessage": {}}):
+            with self.subTest(message):
+                await self.remind()
+                await self.admin(message)
+                for text in ("2", "Вторник", "Ок"):
+                    await self.reply(text)
+                self.assertEqual((self.puts, self.sent), ([], []))
+
+    async def test_bot_resumes_after_pause(self):
+        await self.remind()
+        await self.admin({"conversation": "Здравствуйте"})
+        r._pending_confirmations[PHONE]["admin_at"] -= r.settings.admin_pause_minutes * 60
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+
+    async def test_admin_message_before_reminder_does_not_silence(self):
+        await self.remind()
+        await self.admin({"conversation": "Здравствуйте"}, messageTimestamp=int(time.time()) - 600)
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+
+    async def test_reply_delivered_ahead_of_admin_message(self):
+        await self.remind()
+        r._pending_confirmations[PHONE]["sent_at"] -= 3 * 3600
+        # Everything was written over two hours ago and arrives at once, the "2" first.
+        start = int(time.time()) - 9000
+        await asyncio.gather(
+            self.reply("2", messageTimestamp=start),
+            self.reply("Вторник", messageTimestamp=start + 120),
+            self.admin({"conversation": "На какой день?"}, messageTimestamp=start + 60),
+            self.reply("Ок", messageTimestamp=start + 180),
+        )
+        self.assertEqual((self.puts, self.sent), ([], []))
+
+    async def test_batch_is_handled_as_one_reply(self):
+        cases = {
+            ("Здравствуйте", "1", "Время не 14.00 было?"): "CONFIRMED",
+            ("1", "1"): "CONFIRMED",
+            ("2", "Вторник", "Ок"): "NOT_CONFIRMED",
+        }
+        for texts, status in cases.items():
+            with self.subTest(texts):
+                self.puts.clear()
+                await self.remind()
+                await asyncio.gather(*map(self.reply, texts))
+                self.assertEqual([p["status"] for p in self.puts], [status])
+                self.assertEqual(len(self.sent), 1)
+
+    async def test_message_during_processing_is_not_applied_twice(self):
+        await self.remind()
+        put = r._cliniccards_put_visit
+
+        async def slow_put(payload):
+            await asyncio.sleep(0.05)
+            return await put(payload)
+
+        async def late():
+            await asyncio.sleep(0.02)
+            await self.reply("что?")
+
+        with patch.object(r, "_cliniccards_put_visit", slow_put):
+            await asyncio.gather(self.reply("1"), late())
+        self.assertEqual([p["status"] for p in self.puts], ["CONFIRMED"])
+
+    async def test_message_written_before_reminder_is_not_an_answer(self):
+        await self.remind()
+        await self.reply("ок", messageTimestamp=int(time.time()) - 600)
+        self.assertEqual((self.puts, self.sent), ([], []))
+        self.assertIn(PHONE, r._pending_confirmations)
+
+    async def test_auto_greeting_does_not_silence(self):
+        await self.remind()
+        await self.admin({"conversation": "Спасибо за обращение в Vienna Dental Clinic! Чем мы можем вам помочь?"})
+        await self.reply("1")
+        self.assertEqual(self.puts[0]["status"], "CONFIRMED")
+        with patch.object(r.settings, "whatsapp_auto_greeting", ""):
+            self.assertFalse(r._is_bot_text("Здравствуйте"))
+
+    async def test_bot_messages_and_reactions_do_not_silence(self):
+        await r._process_single_visit(dict(self.visit), self.day, str(self.day))
+        await self.admin({"conversation": self.sent[-1][1]})
+        await self.reply("что?")
+        await self.admin({"extendedTextMessage": {"text": self.sent[-1][1]}})
+        await self.admin({"reactionMessage": {"text": "👍"}})
+        await self.reply("1")
+        self.assertEqual(self.puts[-1]["status"], "CONFIRMED")
+
+    async def test_every_bot_answer_is_recognized_as_bot(self):
+        for text in (*r._BOT_ANSWERS, r._build_reminder_text("01.01.2027", "10:00")):
+            self.assertTrue(r._is_bot_text(text.strip()))
 
     async def test_statuses(self):
         for text, status in (("1", "CONFIRMED"), ("2", "MOVED"), ("3", "CANCELLED")):

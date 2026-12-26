@@ -64,6 +64,12 @@ class Settings(BaseSettings):
     evolution_api_key: str = ""
     evolution_instance: str = ""
 
+    # How long the bot stays silent in a chat after a staff member writes there
+    admin_pause_minutes: int = 120
+    # Beginning of the automatic greeting set up in WhatsApp Business. It is sent from
+    # the clinic's number but must not be taken for a staff member.
+    whatsapp_auto_greeting: str = "Спасибо за обращение в Vienna Dental Clinic"
+
     clinic_timezone: str = "Asia/Almaty"  # Астана = UTC+5, тот же пояс
 
 settings = Settings()
